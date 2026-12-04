@@ -18,7 +18,10 @@ from zoneinfo import ZoneInfo
 CONFIG = '.github/rimworld-build.json'
 EXCLUDED = {'bin', 'obj', '__pycache__', '.git', 'Source', 'Souce', 'packages'}
 DATE_VERSION = r'v\d{4}\.\d{2}\.\d{2}(?:\.[1-9]\d*)?'
-RELEASE_VERSION = re.compile(DATE_VERSION + r'(?:-(alpha|beta|rc)\.[1-9]\d*)?')
+SEMVER_VERSION = r'v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)'
+PRERELEASE = r'(?:-(alpha|beta|rc)\.[1-9]\d*)?'
+RELEASE_VERSIONS = {'date': re.compile(DATE_VERSION + PRERELEASE, re.ASCII),
+                    'semver': re.compile(SEMVER_VERSION + PRERELEASE, re.ASCII)}
 
 
 def git(root, *args):
@@ -49,6 +52,8 @@ def config(root):
         raise ValueError('Invalid schema version or mod slug')
     if value['assemblyMode'] not in ('compile', 'committed'):
         raise ValueError('assemblyMode must be compile or committed')
+    if value.setdefault('versionScheme', 'date') not in RELEASE_VERSIONS:
+        raise ValueError('versionScheme must be date or semver')
     return value
 
 
@@ -75,11 +80,14 @@ def check_fingerprint(root, cfg):
                          '.github/assembly-fingerprints.json; do not blindly accept new hashes.')
 
 
-def validate_version(version, channel):
-    match = RELEASE_VERSION.fullmatch(version)
+def validate_version(version, channel, scheme='date'):
+    match = RELEASE_VERSIONS[scheme].fullmatch(version)
     if not match:
+        if scheme == 'semver':
+            raise ValueError('Use vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-alpha.N/-beta.N/-rc.N')
         raise ValueError('Use vYYYY.MM.DD[.N] or vYYYY.MM.DD[.N]-alpha.N/-beta.N/-rc.N')
-    dt.datetime.strptime(version[1:11], '%Y.%m.%d')
+    if scheme == 'date':
+        dt.datetime.strptime(version[1:11], '%Y.%m.%d')
     if bool(match.group(1)) != (channel == 'prerelease'):
         raise ValueError('Version suffix does not match the selected release channel')
     return version
@@ -114,13 +122,15 @@ def select_version(root, cfg, channel, requested, env=None, now=None):
         requested = env['GITHUB_REF_NAME']
     requested = requested.strip()
     if requested:
-        version = validate_version(requested, channel)
+        version = validate_version(requested, channel, cfg.get('versionScheme', 'date'))
         if version in tags:
             if not is_tag:
                 raise ValueError(f'Tag already exists: {version}')
             if git(root, 'rev-parse', f'{version}^{{commit}}') != commit:
                 raise ValueError('Release tag does not match the packaged commit')
         return version
+    if cfg.get('versionScheme', 'date') == 'semver':
+        raise ValueError('SemVer releases need an explicit version, such as v1.2.3')
     prefix = now.strftime('v%Y.%m.%d')
     if channel == 'prerelease':
         number = 1
@@ -218,13 +228,24 @@ def collect_files(root, cfg):
     return files, about
 
 
+def check_mod_version(about, version):
+    """SemVer releases must match About.xml; a prerelease may also carry only its core version."""
+    declared = (about.findtext('modVersion') or '').strip()
+    allowed = {version[1:], version[1:].split('-')[0]}
+    if declared not in allowed:
+        raise ValueError(f'About.xml modVersion {declared or "(missing)"} does not match release {version}')
+
+
 def package(root, cfg, version, channel, env=None):
     env = os.environ if env is None else env
+    scheme = cfg.get('versionScheme', 'date')
     if channel != 'dev':
-        validate_version(version, channel)
+        validate_version(version, channel, scheme)
     elif not re.fullmatch(r'dev\.\d{4}\.\d{2}\.\d{2}\.\d+\.\d+\.g[0-9a-f]{12}', version):
         raise ValueError('Invalid development build identity')
     files, about = collect_files(root, cfg)
+    if channel != 'dev' and scheme == 'semver':
+        check_mod_version(about, version)
     commit = git(root, 'rev-parse', 'HEAD')
     pr = {}
     event_file = env.get('GITHUB_EVENT_PATH')
