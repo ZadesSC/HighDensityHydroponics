@@ -54,6 +54,14 @@ Development identity contains Los Angeles date, workflow run number, run attempt
 
 Stable/prerelease tags use `vYYYY.MM.DD[.N]`, with `-alpha.N`, `-beta.N`, or `-rc.N` for prereleases. Dates are validated. Blank manual versions use the current date in `America/Los_Angeles`, allocating the next unused stable suffix or beta number from existing tags. Explicit versions reject an existing tag; a tag-triggered run accepts its already-existing tag only at the packaged commit. Release publication is serialized within the repository. Concurrent pending release requests can be replaced by GitHub's concurrency scheduling; check the run rather than assuming every queued request publishes.
 
+### SemVer releases
+
+A consumer can set `"versionScheme": "semver"` in `rimworld-build.json`. The default is `"date"`, so existing consumers are unchanged. With SemVer:
+
+- Tags are `vMAJOR.MINOR.PATCH`, with `-alpha.N`, `-beta.N`, or `-rc.N` for prereleases. The channel rules are the same as for date versions.
+- There is no automatic allocation. A manual run needs an explicit `version`, and a tag push uses the tag.
+- Stable and prerelease packages fail unless `About.xml` `<modVersion>` equals the version without its `v`. A prerelease may instead carry only its core version, so `2.1.0` passes for `v2.1.0-beta.1`. Dev builds skip this check.
+
 Mod release version and supported RimWorld versions are separate. Normally distribute all supported game versions together and describe them in release notes and the Actions build summary. Do not put `1.6-1.7` in filenames or change package IDs/DLL names to match the slug.
 
 Existing semantic versions in `About.xml` and project files are preserved as internal mod/assembly versions. Calendar tags identify the distribution; they do not replace compiler/NuGet versions. The internal build summary includes `modVersion` separately. Existing historical releases/tags retain their original names.

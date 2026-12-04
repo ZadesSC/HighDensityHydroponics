@@ -47,6 +47,53 @@ class BuildContract(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build.validate_version(version, channel)
 
+    def test_semver_versions_and_channels(self):
+        for version, channel in [('v2.0.1', 'stable'), ('v0.1.0', 'stable'), ('v10.20.30', 'stable'),
+                                 ('v2.1.0-beta.1', 'prerelease'), ('v2.1.0-rc.2', 'prerelease')]:
+            self.assertEqual(build.validate_version(version, channel, 'semver'), version)
+        for version, channel in [('2.0.1', 'stable'), ('v2.0', 'stable'), ('v02.0.1', 'stable'),
+                                 ('v2.0.1-beta.1', 'stable'), ('v2.0.1', 'prerelease'),
+                                 ('v2.0.1-beta.0', 'prerelease'),
+                                 ('v2.0.1;echo x', 'stable')]:
+            with self.assertRaises(ValueError):
+                build.validate_version(version, channel, 'semver')
+        with self.assertRaises(ValueError):
+            build.validate_version('v2.0.1', 'stable')
+
+    def test_semver_needs_an_explicit_version(self):
+        self.cfg['versionScheme'] = 'semver'
+        self.assertEqual(build.select_version(self.root, self.cfg, 'stable', 'v2.0.1', {}, self.now), 'v2.0.1')
+        with self.assertRaisesRegex(ValueError, 'explicit version'):
+            build.select_version(self.root, self.cfg, 'stable', '', {}, self.now)
+
+    def test_semver_tag_release_uses_the_tag(self):
+        self.cfg['versionScheme'] = 'semver'
+        subprocess.run(['git', '-C', str(self.root), 'branch', '-M', 'main'], check=True)
+        subprocess.run(['git', '-C', str(self.root), 'update-ref', 'refs/remotes/origin/main', 'HEAD'], check=True)
+        subprocess.run(['git', '-C', str(self.root), 'tag', 'v2.0.1'], check=True)
+        env = {'GITHUB_EVENT_NAME': 'push', 'GITHUB_REF_TYPE': 'tag', 'GITHUB_REF_NAME': 'v2.0.1'}
+        self.assertEqual(build.select_version(self.root, self.cfg, 'stable', '', env, self.now), 'v2.0.1')
+
+    def test_semver_release_must_match_mod_version(self):
+        self.cfg['versionScheme'] = 'semver'
+        about = self.root / 'About/About.xml'
+        about.write_text('<ModMetaData><name>Example</name><supportedVersions><li>1.7</li>'
+                         '</supportedVersions><modVersion>2.0.1</modVersion></ModMetaData>')
+        self.assertEqual(build.package(self.root, self.cfg, 'v2.0.1', 'stable', {})['modVersion'], '2.0.1')
+        build.package(self.root, self.cfg, 'v2.0.1-beta.1', 'prerelease', {})
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            build.package(self.root, self.cfg, 'v2.0.2', 'stable', {})
+        about.write_text('<ModMetaData><name>Example</name><supportedVersions><li>1.7</li>'
+                         '</supportedVersions></ModMetaData>')
+        with self.assertRaisesRegex(ValueError, 'missing'):
+            build.package(self.root, self.cfg, 'v2.0.1', 'stable', {})
+
+    def test_unknown_version_scheme_is_rejected(self):
+        (self.root / build.CONFIG).write_text(json.dumps({'schemaVersion': 1, 'slug': 'Example',
+                                                         'assemblyMode': 'committed', 'versionScheme': 'calver'}))
+        with self.assertRaisesRegex(ValueError, 'versionScheme'):
+            build.config(self.root)
+
     def test_same_day_allocation_and_explicit_collision(self):
         for tag in ['v2026.10.26', 'v2026.10.26.1', 'v2026.10.26-beta.1']:
             subprocess.run(['git', '-C', str(self.root), 'tag', tag], check=True)
