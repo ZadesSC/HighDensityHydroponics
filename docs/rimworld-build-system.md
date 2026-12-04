@@ -64,7 +64,7 @@ A consumer can set `"versionScheme": "semver"` in `rimworld-build.json`. The def
 
 Mod release version and supported RimWorld versions are separate. Normally distribute all supported game versions together and describe them in release notes and the Actions build summary. Do not put `1.6-1.7` in filenames or change package IDs/DLL names to match the slug.
 
-Existing semantic versions in `About.xml` and project files are preserved as internal mod/assembly versions. Calendar tags identify the distribution; they do not replace compiler/NuGet versions. The internal build summary includes `modVersion` separately. Existing historical releases/tags retain their original names.
+Existing semantic versions in `About.xml` and project files are preserved as internal mod/assembly versions. With the default date scheme, calendar tags identify the distribution and do not replace compiler/NuGet versions; SemVer consumers instead keep the tag and `modVersion` equal. The internal build summary includes `modVersion` separately. Existing historical releases/tags retain their original names.
 
 ## Triggers and release policy
 

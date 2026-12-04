@@ -54,7 +54,7 @@ class BuildContract(unittest.TestCase):
         for version, channel in [('2.0.1', 'stable'), ('v2.0', 'stable'), ('v02.0.1', 'stable'),
                                  ('v2.0.1-beta.1', 'stable'), ('v2.0.1', 'prerelease'),
                                  ('v2.0.1-beta.0', 'prerelease'),
-                                 ('v2.0.1;echo x', 'stable')]:
+                                 ('v2.0.1;echo x', 'stable'), ('v1\u0662.0.0', 'stable')]:
             with self.assertRaises(ValueError):
                 build.validate_version(version, channel, 'semver')
         with self.assertRaises(ValueError):

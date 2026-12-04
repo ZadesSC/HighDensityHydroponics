@@ -20,8 +20,8 @@ EXCLUDED = {'bin', 'obj', '__pycache__', '.git', 'Source', 'Souce', 'packages'}
 DATE_VERSION = r'v\d{4}\.\d{2}\.\d{2}(?:\.[1-9]\d*)?'
 SEMVER_VERSION = r'v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)'
 PRERELEASE = r'(?:-(alpha|beta|rc)\.[1-9]\d*)?'
-RELEASE_VERSIONS = {'date': re.compile(DATE_VERSION + PRERELEASE),
-                    'semver': re.compile(SEMVER_VERSION + PRERELEASE)}
+RELEASE_VERSIONS = {'date': re.compile(DATE_VERSION + PRERELEASE, re.ASCII),
+                    'semver': re.compile(SEMVER_VERSION + PRERELEASE, re.ASCII)}
 
 
 def git(root, *args):
