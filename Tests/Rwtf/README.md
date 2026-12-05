@@ -92,3 +92,38 @@ Checks cover:
 - An unfinished harvest job with an HDH-queued replacement survives checkpoint reload.
 
 The same interventions as the sowing fixture apply, plus a forced Harvest stage.
+
+# Rim Plant Species Xeno harvest regression
+
+`ContinuousHarvestXeno.cs` covers plants from Rim Plant Species Xeno
+(`RedstonePanda.PlantSpeciesXeno`), whose `XenoPlant.Plant_MultiHarvest` overrides
+`PlantCollected` without calling base for regrowing harvests. Load Harmony, Rim Plant
+Species Xeno and the staged candidate in that order, use
+`HdhXenoHarvestFixture.Contract` for `fixtureContract`, and run case `hdh.harvest-xeno`:
+
+```sh
+rwtf --config /absolute/local.json build --version 1.6 --adapter /absolute/ContinuousHarvestXeno.cs
+rwtf --config /absolute/local.json run --version 1.6 --case hdh.harvest-xeno --ticks 600 --timeout 900 --tag xeno16
+```
+
+Checks cover:
+
+- `XP_PlantSpeciesR` uses `Plant_MultiHarvest`, and its override carries the HDH prefix
+  and postfix owned by `highdensityhydro.xenoplant.patch`.
+- With the shipped def (harvestWork 500) every collected tile is refilled in the same
+  tick, each job collects vanilla's batch (four plants already fill 2400 work), every
+  stored plant is collected once, the bay returns to Growing at 0.30 growth with every
+  plant and `XP_RPlantMeat` is placed.
+- With harvestWork temporarily set to 200 the first job continues onto refilled tiles
+  (twelve plants). The expected count is derived from the job's initial queue.
+- A destroying variant (harvestAfterGrowth temporarily 0) takes the override's base
+  call. The first job still gets the full batch, so the collection is not counted twice,
+  and the bay resets to Sowing with no plants left.
+- An unfinished Xeno harvest job survives checkpoint reload. Issue #28 logs a
+  "Could not resolve reference" error on that reload, which makes the framework mark
+  the run invalid even when every check passes.
+
+Case `hdh.harvest-xeno-absent` in the same file runs without Xeno and checks that no
+method is patched by `highdensityhydro.xenoplant.patch`. The def overrides are restored
+in `finally`. Against an HDH build without the override patch, the refill and
+continuation checks fail.

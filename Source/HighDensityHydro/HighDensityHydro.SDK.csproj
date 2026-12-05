@@ -26,6 +26,7 @@
     <Compile Include="GrowerSowPatch.cs" />
         <Compile Include="SowCompletionPatch.cs" />
     <Compile Include="HarvestContinuationPatch.cs" />
+    <Compile Include="XenoPlantHarvestPatch.cs" />
     <Compile Include="HydroCoreLogic.cs" />
     <Compile Include="HydroStatsExtension.cs" />
     <Compile Include="ITab_HDHDetails.cs" />
