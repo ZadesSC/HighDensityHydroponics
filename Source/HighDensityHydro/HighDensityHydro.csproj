@@ -74,6 +74,7 @@
         <Compile Include="GrowerSowPatch.cs" />
         <Compile Include="SowCompletionPatch.cs" />
         <Compile Include="HarvestContinuationPatch.cs" />
+        <Compile Include="XenoPlantHarvestPatch.cs" />
         <Compile Include="HydroStatsExtension.cs" />
         <Compile Include="Properties\AssemblyInfo.cs"/>
     </ItemGroup>

@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
 using RimWorld;
@@ -24,9 +26,19 @@ namespace HighDensityHydro
         private static readonly ConditionalWeakTable<JobDriver, StrongBox<float>> CollectedWork =
             new ConditionalWeakTable<JobDriver, StrongBox<float>>();
 
-        public static void Prefix(Plant __instance, out CollectedPlant __state)
+        // Set by XenoPlantHarvestPatch after it patches that mod's PlantCollected override.
+        internal static Type OverridePatchedPlantType;
+
+        public static void Prefix(Plant __instance, MethodBase __originalMethod, out CollectedPlant __state)
         {
             __state = null;
+            // The override may call base; its own patch handles the plant, so skip the nested base call.
+            if (OverridePatchedPlantType != null && __originalMethod.DeclaringType == typeof(Plant) &&
+                OverridePatchedPlantType.IsInstanceOfType(__instance))
+            {
+                return;
+            }
+
             Map map = __instance.Map;
             if (map == null || !__instance.Spawned)
             {
