@@ -54,6 +54,19 @@ def config(root):
         raise ValueError('assemblyMode must be compile or committed')
     if value.setdefault('versionScheme', 'date') not in RELEASE_VERSIONS:
         raise ValueError('versionScheme must be date or semver')
+    prebuilt = value.setdefault('prebuiltAssemblies', {})
+    if not isinstance(prebuilt, dict) or not all(
+            isinstance(name, str) and isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha, re.ASCII)
+            for name, sha in prebuilt.items()):
+        raise ValueError('prebuiltAssemblies must map each DLL path to its lowercase SHA256')
+    if set(prebuilt) & set(value.get('assemblies', [])):
+        raise ValueError('A DLL cannot be both built (assemblies) and prebuilt (prebuiltAssemblies)')
+    omitted = value.setdefault('omitVersions', [])
+    if not isinstance(omitted, list) or not all(isinstance(v, str) and re.fullmatch(r'\d+\.\d+', v, re.ASCII)
+                                                for v in omitted):
+        raise ValueError('omitVersions must list RimWorld versions such as "1.6"')
+    if len(set(omitted)) != len(omitted) or set(omitted) & set(value.get('supportedVersions', [])):
+        raise ValueError('omitVersions must be unique and must not overlap supportedVersions')
     return value
 
 
@@ -184,6 +197,51 @@ def prepare(root, cfg):
             subprocess.run(command, cwd=root, check=True, env=command_env)
 
 
+def packaged_assemblies(cfg):
+    return [*cfg['assemblies'], *cfg.get('prebuiltAssemblies', {})]
+
+
+def check_prebuilt(root, cfg, files):
+    """A prebuilt DLL ships as committed: it must be tracked by git and match its pinned SHA256."""
+    for name, expected in cfg.get('prebuiltAssemblies', {}).items():
+        tracked = subprocess.run(['git', '-C', str(root), 'ls-files', '--error-unmatch', '--', name],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if tracked.returncode != 0:
+            raise ValueError(f'Prebuilt DLL is not committed to git: {name}')
+        actual = hashlib.sha256(files[name]).hexdigest()
+        if actual != expected:
+            raise ValueError(f'Prebuilt DLL {name} has SHA256 {actual}, but the build config pins {expected}. '
+                             'Update the pin only after validating the new DLL.')
+
+
+def omit_versions(files, omitted):
+    """Drop omitted game versions from the packaged About.xml and LoadFolders.xml only.
+
+    Text edits rather than an XML rewrite, so comments and formatting survive. The working tree is untouched."""
+    if not omitted:
+        return
+    about = files['About/About.xml'].decode('utf-8')
+    block = re.search(r'(<supportedVersions\b[^>]*>)(.*?)(</supportedVersions>)', about, re.DOTALL)
+    if not block:
+        raise ValueError('About.xml has no supportedVersions to omit from')
+    body = block.group(2)
+    for version in omitted:
+        body, count = re.subn(r'[ \t]*<li>\s*' + re.escape(version) + r'\s*</li>[ \t]*(?:\r?\n)?', '', body)
+        if count != 1:
+            raise ValueError(f'omitVersions names {version}, which About.xml does not list exactly once')
+    about = about[:block.start(2)] + body + about[block.end(2):]
+    ET.fromstring(about.encode('utf-8'))
+    files['About/About.xml'] = about.encode('utf-8')
+    if 'LoadFolders.xml' in files:
+        folders = files['LoadFolders.xml'].decode('utf-8')
+        for version in omitted:
+            tag = re.escape('v' + version)
+            folders = re.sub(r'[ \t]*(?:<' + tag + r'\s*/>|<' + tag + r'>.*?</' + tag + r'>)[ \t]*(?:\r?\n)?',
+                             '', folders, flags=re.DOTALL)
+        ET.fromstring(folders.encode('utf-8'))
+        files['LoadFolders.xml'] = folders.encode('utf-8')
+
+
 def collect_files(root, cfg):
     paths = set()
     for name in cfg['include']:
@@ -202,13 +260,15 @@ def collect_files(root, cfg):
         if path.is_file():
             if path.suffix.lower() == '.xml':
                 ET.parse(path)
-            if path.suffix.lower() == '.dll' and relative not in cfg['assemblies']:
+            if path.suffix.lower() == '.dll' and relative not in packaged_assemblies(cfg):
                 raise ValueError(f'Unexpected dependency or unlisted DLL: {relative}')
             files[relative] = path.read_bytes()
-    required = ['About/About.xml', *cfg['assemblies']]
+    required = ['About/About.xml', *packaged_assemblies(cfg)]
     for name in required:
         if name not in files or not files[name]:
             raise ValueError(f'Missing or empty runtime file: {name}')
+    check_prebuilt(root, cfg, files)
+    omit_versions(files, cfg.get('omitVersions', []))
     about = ET.fromstring(files['About/About.xml'])
     supported = [x.text for x in about.findall('supportedVersions/li')]
     if supported != cfg['supportedVersions']:
@@ -254,11 +314,13 @@ def package(root, cfg, version, channel, env=None):
     info = {'schemaVersion': 1, 'mod': cfg['slug'], 'version': version,
             'channel': channel, 'commit': commit, 'ref': env.get('GITHUB_REF', git(root, 'branch', '--show-current')),
             'event': env.get('GITHUB_EVENT_NAME', 'local'), 'supportedVersions': cfg['supportedVersions'],
+            'omittedVersions': cfg.get('omitVersions', []),
             'modVersion': about.findtext('modVersion'), 'assemblyMode': cfg['assemblyMode'],
             'assemblyProvenance': ('Compiled from source in this run' if cfg['assemblyMode'] == 'compile'
                                    else 'Committed DLLs checked against source/assembly fingerprint baseline'),
             'dependencies': cfg.get('references', []) + cfg.get('dependencyNotes', []),
-            'assemblySha256': {name: hashlib.sha256(files[name]).hexdigest() for name in cfg['assemblies']},
+            'assemblySha256': {name: hashlib.sha256(files[name]).hexdigest() for name in packaged_assemblies(cfg)},
+            'prebuiltAssemblies': sorted(cfg.get('prebuiltAssemblies', {})),
             'toolingCommit': env.get('RIMWORLD_TOOLING_REF', 'local'),
             'prNumber': pr.get('number'), 'prHeadCommit': pr.get('head', {}).get('sha'),
             'runId': env.get('GITHUB_RUN_ID'), 'runAttempt': env.get('GITHUB_RUN_ATTEMPT')}
@@ -294,7 +356,9 @@ def package(root, cfg, version, channel, env=None):
     notes = [f'RimWorld: {", ".join(cfg["supportedVersions"])}.',
              f'Install: extract `{archive_path.name}` into your RimWorld Mods directory.',
              'Replace the existing mod folder before installing; keep only one copy enabled.',
-             f'Commit: `{commit}`. Assembly mode: `{cfg["assemblyMode"]}`.',
+             f'Commit: `{commit}`. Assembly mode: `{cfg["assemblyMode"]}`.'
+             + (' Prebuilt, SHA256-pinned: ' + ', '.join(f'`{name}`' for name in cfg['prebuiltAssemblies']) + '.'
+                if cfg.get('prebuiltAssemblies') else ''),
              'Required mods: ' + ', '.join(x.findtext('displayName') or x.findtext('packageId') or ''
                                            for x in about.findall('modDependencies/li')) + '.',
              'Download the named mod ZIP; GitHub source archives are not the installable package.']
