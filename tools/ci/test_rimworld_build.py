@@ -238,11 +238,27 @@ class BuildContract(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not committed'):
             build.collect_files(self.root, self.cfg)
 
+    def test_prebuilt_dll_must_exist_in_head_and_match_its_bytes(self):
+        name = '1.6/Assemblies/Example.dll'
+        sha = self.add_frozen_16(commit=False)
+        self.cfg.update(supportedVersions=['1.6', '1.7'], include=['About', 'LoadFolders.xml', '1.6', '1.7'],
+                        prebuiltAssemblies={name: sha})
+        subprocess.run(['git', '-C', str(self.root), 'add', name], check=True)
+        with self.assertRaisesRegex(ValueError, 'not committed'):
+            build.collect_files(self.root, self.cfg)
+        subprocess.run(['git', '-C', str(self.root), 'commit', '-qm', 'pin DLL'], check=True)
+        (self.root / name).write_bytes(b'local replacement')
+        self.cfg['prebuiltAssemblies'][name] = build.digest(self.root / name)
+        with self.assertRaisesRegex(ValueError, 'differs from HEAD'):
+            build.collect_files(self.root, self.cfg)
+
     def test_prebuilt_config_is_validated(self):
         base = {'schemaVersion': 1, 'slug': 'Example', 'assemblyMode': 'compile',
                 'assemblies': ['1.7/Assemblies/Example.dll'], 'supportedVersions': ['1.7']}
         for extra, message in [
                 ({'prebuiltAssemblies': {'1.7/Assemblies/Example.dll': 'a' * 64}}, 'both built'),
+                ({'assemblies': ['./1.6/Assemblies/Example.dll'],
+                  'prebuiltAssemblies': {'1.6/Assemblies/Example.dll': 'a' * 64}}, 'both built'),
                 ({'prebuiltAssemblies': {'1.6/Assemblies/Example.dll': 'not-a-hash'}}, 'lowercase SHA256'),
                 ({'omitVersions': ['1.7']}, 'overlap'),
                 ({'omitVersions': ['1.6', '1.6']}, 'unique'),

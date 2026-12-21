@@ -171,7 +171,7 @@ Two optional `rimworld-build.json` keys cover a game version that no longer gets
 ```
 
 - `assemblies` lists the DLLs this build compiles. Compile mode still deletes them before the build commands run.
-- `prebuiltAssemblies` maps each DLL that is copied as committed to its lowercase SHA256. It is never deleted or rebuilt. It must be tracked by git, present, non-empty and match its pin, or packaging fails.
+- `prebuiltAssemblies` maps each DLL that is copied as committed to its lowercase SHA256. It is never deleted or rebuilt. It must be present, non-empty and match both the committed bytes in `HEAD` and its pin, or packaging fails.
 - A path cannot be in both lists. The prebuilt DLL's folder still has to be in `include`, and its game version stays in `supportedVersions`.
 - Build info records every packaged DLL's hash and lists the prebuilt ones; release notes name them as prebuilt and SHA256-pinned.
 - Update a pin only after validating the replacement DLL. Get the hash with `shasum -a 256 <path>`.

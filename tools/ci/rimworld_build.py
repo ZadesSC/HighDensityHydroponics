@@ -60,8 +60,12 @@ def config(root):
             isinstance(name, str) and isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha, re.ASCII)
             for name, sha in prebuilt.items()):
         raise ValueError('prebuiltAssemblies must map each DLL path to its lowercase SHA256')
-    if set(prebuilt) & set(value.get('assemblies', [])):
-        raise ValueError('A DLL cannot be both built (assemblies) and prebuilt (prebuiltAssemblies)')
+    if prebuilt:
+        pinned = [safe_path(root, name).resolve() for name in prebuilt]
+        for name in value.get('assemblies', []):
+            output = safe_path(root, name).resolve()
+            if output in pinned or (output.exists() and any(p.exists() and output.samefile(p) for p in pinned)):
+                raise ValueError('A DLL cannot be both built (assemblies) and prebuilt (prebuiltAssemblies)')
     omitted = value.setdefault('omitVersions', [])
     if not isinstance(omitted, list) or not all(isinstance(v, str) and re.fullmatch(r'\d+\.\d+', v, re.ASCII)
                                                 for v in omitted):
@@ -205,10 +209,12 @@ def packaged_assemblies(cfg):
 def check_prebuilt(root, cfg, files):
     """A prebuilt DLL ships as committed: it must be tracked by git and match its pinned SHA256."""
     for name, expected in cfg.get('prebuiltAssemblies', {}).items():
-        tracked = subprocess.run(['git', '-C', str(root), 'ls-files', '--error-unmatch', '--', name],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if tracked.returncode != 0:
+        committed = subprocess.run(['git', '-C', str(root), 'cat-file', 'blob', f'HEAD:{name}'],
+                                   capture_output=True)
+        if committed.returncode != 0:
             raise ValueError(f'Prebuilt DLL is not committed to git: {name}')
+        if committed.stdout != files[name]:
+            raise ValueError(f'Prebuilt DLL differs from HEAD: {name}')
         actual = hashlib.sha256(files[name]).hexdigest()
         if actual != expected:
             raise ValueError(f'Prebuilt DLL {name} has SHA256 {actual}, but the build config pins {expected}. '
