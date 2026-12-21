@@ -265,6 +265,45 @@ class BuildContract(unittest.TestCase):
         self.assertIn('<li>1.6</li>', (self.root / 'About/About.xml').read_text())
         self.assertIn('<v1.6>', (self.root / 'LoadFolders.xml').read_text())
 
+    def test_omitted_version_cannot_ship_even_as_prebuilt(self):
+        sha = self.add_frozen_16()
+        self.cfg.update(omitVersions=['1.6'], prebuiltAssemblies={'1.6/Assemblies/Example.dll': sha})
+        self.cfg['include'].append('1.6')
+        with self.assertRaisesRegex(ValueError, 'omitted version 1.6'):
+            build.collect_files(self.root, self.cfg)
+
+    def test_omitted_version_cannot_ship_nested_content(self):
+        self.add_frozen_16()
+        content = self.root / '1.6/Defs/Plants.xml'
+        content.parent.mkdir()
+        content.write_text('<Defs/>')
+        self.cfg['omitVersions'] = ['1.6']
+        self.cfg['include'].append('1.6/Defs')
+        with self.assertRaisesRegex(ValueError, 'omitted version 1.6'):
+            build.collect_files(self.root, self.cfg)
+
+    def test_comment_does_not_count_as_an_omitted_version(self):
+        path = self.root / 'About/About.xml'
+        path.write_text(path.read_text().replace('<supportedVersions>',
+                                                 '<supportedVersions><!-- <li>1.6</li> -->'))
+        self.cfg['omitVersions'] = ['1.6']
+        with self.assertRaisesRegex(ValueError, 'does not list'):
+            build.collect_files(self.root, self.cfg)
+
+    def test_omission_preserves_commented_examples_and_surrounding_bytes(self):
+        self.add_frozen_16()
+        self.cfg['omitVersions'] = ['1.6']
+        about = (b'<ModMetaData><!-- <supportedVersions><li>1.6</li></supportedVersions> -->'
+                 b'<supportedVersions><!-- <li>1.6</li> -->\r\n<li>1.7</li></supportedVersions></ModMetaData>')
+        folders = b'<loadFolders><!-- <v1.6><li>1.6</li></v1.6> --><v1.7><li>1.7</li></v1.7></loadFolders>'
+        (self.root / 'About/About.xml').write_bytes(about.replace(b'\r\n', b'\r\n<li>1.6</li>'))
+        for mapping in (b'<v1.6 />', b'<v1.6><li/></v1.6 >', b'<v1.6><!-- </v1.6> --><li>1.6</li></v1.6>'):
+            with self.subTest(mapping=mapping):
+                (self.root / 'LoadFolders.xml').write_bytes(folders.replace(b'<v1.7>', mapping + b'<v1.7>'))
+                files, _ = build.collect_files(self.root, self.cfg)
+                self.assertEqual(files['About/About.xml'], about)
+                self.assertEqual(files['LoadFolders.xml'], folders)
+
     def test_omitted_version_must_be_in_about(self):
         self.cfg['omitVersions'] = ['1.5']
         with self.assertRaisesRegex(ValueError, 'does not list'):

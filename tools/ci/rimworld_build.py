@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 import zipfile
 from zoneinfo import ZoneInfo
 
@@ -214,32 +215,61 @@ def check_prebuilt(root, cfg, files):
                              'Update the pin only after validating the new DLL.')
 
 
-def omit_versions(files, omitted):
-    """Drop omitted game versions from the packaged About.xml and LoadFolders.xml only.
+def remove_version_elements(data, omitted, *, about):
+    """Use Expat's byte offsets to splice out real elements without reserializing the XML."""
+    parser = expat.ParserCreate(encoding='UTF-8')
+    stack = []
+    spans = []
+    counts = dict.fromkeys(omitted, 0)
 
-    Text edits rather than an XML rewrite, so comments and formatting survive. The working tree is untouched."""
+    def start(tag, attrs):
+        stack.append((tag, parser.CurrentByteIndex, []))
+
+    def characters(text):
+        stack[-1][2].append(text)
+
+    def end(tag):
+        _, begin, chunks = stack.pop()
+        if about:
+            if len(stack) != 2 or stack[-1][0] != 'supportedVersions' or tag != 'li':
+                return
+            version = ''.join(chunks).strip()
+        else:
+            if len(stack) != 1 or not tag.startswith('v'):
+                return
+            version = tag[1:]
+        if version not in counts:
+            return
+        counts[version] += 1
+        # For an empty element Expat already points past '/>', otherwise at '</'.
+        finish = parser.CurrentByteIndex
+        if data.startswith(b'</' + tag.encode(), finish):
+            finish = data.index(b'>', finish) + 1
+        spans.append((begin, finish))
+
+    parser.StartElementHandler = start
+    parser.CharacterDataHandler = characters
+    parser.EndElementHandler = end
+    parser.Parse(data, True)
+    if about:
+        for version, count in counts.items():
+            if count != 1:
+                raise ValueError(f'omitVersions names {version}, which About.xml does not list exactly once')
+    for begin, finish in reversed(spans):
+        data = data[:begin] + data[finish:]
+    return data
+
+
+def omit_versions(files, omitted):
     if not omitted:
         return
-    about = files['About/About.xml'].decode('utf-8')
-    block = re.search(r'(<supportedVersions\b[^>]*>)(.*?)(</supportedVersions>)', about, re.DOTALL)
-    if not block:
-        raise ValueError('About.xml has no supportedVersions to omit from')
-    body = block.group(2)
-    for version in omitted:
-        body, count = re.subn(r'[ \t]*<li>\s*' + re.escape(version) + r'\s*</li>[ \t]*(?:\r?\n)?', '', body)
-        if count != 1:
-            raise ValueError(f'omitVersions names {version}, which About.xml does not list exactly once')
-    about = about[:block.start(2)] + body + about[block.end(2):]
-    ET.fromstring(about.encode('utf-8'))
-    files['About/About.xml'] = about.encode('utf-8')
+    for name in files:
+        folder, sep, _ = name.partition('/')
+        if sep and folder in omitted:
+            raise ValueError(f'Cannot package files for omitted version {folder}: {name}')
+    files['About/About.xml'] = remove_version_elements(files['About/About.xml'], omitted, about=True)
     if 'LoadFolders.xml' in files:
-        folders = files['LoadFolders.xml'].decode('utf-8')
-        for version in omitted:
-            tag = re.escape('v' + version)
-            folders = re.sub(r'[ \t]*(?:<' + tag + r'\s*/>|<' + tag + r'>.*?</' + tag + r'>)[ \t]*(?:\r?\n)?',
-                             '', folders, flags=re.DOTALL)
-        ET.fromstring(folders.encode('utf-8'))
-        files['LoadFolders.xml'] = folders.encode('utf-8')
+        files['LoadFolders.xml'] = remove_version_elements(files['LoadFolders.xml'], omitted, about=False)
 
 
 def collect_files(root, cfg):

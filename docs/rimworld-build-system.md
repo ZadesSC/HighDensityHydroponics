@@ -184,8 +184,8 @@ Two optional `rimworld-build.json` keys cover a game version that no longer gets
 ```
 
 - About.xml's versions minus `omitVersions` must equal `supportedVersions` in order. A version added to About.xml later still fails the build until the config names it.
-- The packaged `About/About.xml` drops the omitted `<li>` entries and the packaged `LoadFolders.xml` drops the omitted `<vX.Y>` blocks. These are text edits, so comments and formatting survive. The repository files are not changed.
-- Leave the omitted version's folder out of `include`. Other per-version About.xml blocks (`...ByVersion`) are left as they are; RimWorld ignores entries for other versions.
+- The packaged `About/About.xml` drops the omitted `<li>` entries and the packaged `LoadFolders.xml` drops the omitted `<vX.Y>` blocks. Only live XML elements count. Comments and formatting outside the removed elements are preserved byte for byte. The repository files are not changed.
+- Packaging fails if any file under an omitted top-level version folder is included, even through a nested path or a pinned DLL. Other per-version About.xml blocks (`...ByVersion`) are left as they are; RimWorld ignores entries for other versions.
 - An omitted version that About.xml does not list exactly once, or one that is also in `supportedVersions`, fails the build.
 
 ## Local validation and maintenance
