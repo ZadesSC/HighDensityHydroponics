@@ -188,5 +188,150 @@ class BuildContract(unittest.TestCase):
         self.assertNotIn('About/BUILD_INFO.json', files)
 
 
+    def add_frozen_16(self, commit=True):
+        """A frozen 1.6 build next to the 1.7 one, as committed DLL plus About/LoadFolders entries."""
+        files = {
+            'About/About.xml': '<ModMetaData><name>Example</name>\n  <!-- kept -->\n  <supportedVersions>\n'
+                               '    <li>1.6</li>\n    <li>1.7</li>\n  </supportedVersions>\n</ModMetaData>\n',
+            'LoadFolders.xml': '<loadFolders>\n  <!-- 1.6 is frozen -->\n  <v1.6>\n    <li>1.6</li>\n  </v1.6>\n'
+                               '  <v1.7>\n    <li>1.7</li>\n  </v1.7>\n</loadFolders>\n',
+            '1.6/Assemblies/Example.dll': 'frozen 1.6 DLL',
+        }
+        for name, data in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(data)
+        if commit:
+            subprocess.run(['git', '-C', str(self.root), 'add', '.'], check=True)
+            subprocess.run(['git', '-C', str(self.root), 'commit', '-qm', 'frozen 1.6'], check=True)
+        return build.digest(self.root / '1.6/Assemblies/Example.dll')
+
+    def test_prebuilt_dll_survives_compile_and_ships_unchanged(self):
+        sha = self.add_frozen_16()
+        self.cfg.update(assemblyMode='compile', commands=[['python3', '-c',
+                        'from pathlib import Path; p = Path("1.7/Assemblies/Example.dll"); '
+                        'p.parent.mkdir(parents=True, exist_ok=True); p.write_text("rebuilt")']],
+                        supportedVersions=['1.6', '1.7'], include=['About', 'LoadFolders.xml', '1.6', '1.7'],
+                        prebuiltAssemblies={'1.6/Assemblies/Example.dll': sha})
+        build.prepare(self.root, self.cfg)
+        files, _ = build.collect_files(self.root, self.cfg)
+        self.assertEqual(files['1.6/Assemblies/Example.dll'], b'frozen 1.6 DLL')
+        self.assertEqual(files['1.7/Assemblies/Example.dll'], b'rebuilt')
+        info = build.package(self.root, self.cfg, build.select_version(self.root, self.cfg, 'dev', '', {}, self.now),
+                             'dev', {})
+        self.assertEqual(info['assemblySha256']['1.6/Assemblies/Example.dll'], sha)
+        self.assertEqual(info['prebuiltAssemblies'], ['1.6/Assemblies/Example.dll'])
+        self.assertIn('Prebuilt, SHA256-pinned: `1.6/Assemblies/Example.dll`',
+                      (self.root / 'release-notes.txt').read_text())
+
+    def test_prebuilt_dll_must_match_its_pin(self):
+        self.add_frozen_16()
+        self.cfg.update(supportedVersions=['1.6', '1.7'], include=['About', 'LoadFolders.xml', '1.6', '1.7'],
+                        prebuiltAssemblies={'1.6/Assemblies/Example.dll': '0' * 64})
+        with self.assertRaisesRegex(ValueError, 'build config pins'):
+            build.collect_files(self.root, self.cfg)
+
+    def test_prebuilt_dll_must_be_committed(self):
+        sha = self.add_frozen_16(commit=False)
+        self.cfg.update(supportedVersions=['1.6', '1.7'], include=['About', 'LoadFolders.xml', '1.6', '1.7'],
+                        prebuiltAssemblies={'1.6/Assemblies/Example.dll': sha})
+        with self.assertRaisesRegex(ValueError, 'not committed'):
+            build.collect_files(self.root, self.cfg)
+
+    def test_prebuilt_dll_must_exist_in_head_and_match_its_bytes(self):
+        name = '1.6/Assemblies/Example.dll'
+        sha = self.add_frozen_16(commit=False)
+        self.cfg.update(supportedVersions=['1.6', '1.7'], include=['About', 'LoadFolders.xml', '1.6', '1.7'],
+                        prebuiltAssemblies={name: sha})
+        subprocess.run(['git', '-C', str(self.root), 'add', name], check=True)
+        with self.assertRaisesRegex(ValueError, 'not committed'):
+            build.collect_files(self.root, self.cfg)
+        subprocess.run(['git', '-C', str(self.root), 'commit', '-qm', 'pin DLL'], check=True)
+        (self.root / name).write_bytes(b'local replacement')
+        self.cfg['prebuiltAssemblies'][name] = build.digest(self.root / name)
+        with self.assertRaisesRegex(ValueError, 'differs from HEAD'):
+            build.collect_files(self.root, self.cfg)
+
+    def test_prebuilt_config_is_validated(self):
+        base = {'schemaVersion': 1, 'slug': 'Example', 'assemblyMode': 'compile',
+                'assemblies': ['1.7/Assemblies/Example.dll'], 'supportedVersions': ['1.7']}
+        for extra, message in [
+                ({'prebuiltAssemblies': {'1.7/Assemblies/Example.dll': 'a' * 64}}, 'both built'),
+                ({'assemblies': ['./1.6/Assemblies/Example.dll'],
+                  'prebuiltAssemblies': {'1.6/Assemblies/Example.dll': 'a' * 64}}, 'both built'),
+                ({'prebuiltAssemblies': {'1.6/Assemblies/Example.dll': 'not-a-hash'}}, 'lowercase SHA256'),
+                ({'omitVersions': ['1.7']}, 'overlap'),
+                ({'omitVersions': ['1.6', '1.6']}, 'unique'),
+                ({'omitVersions': ['latest']}, 'RimWorld versions')]:
+            (self.root / build.CONFIG).write_text(json.dumps({**base, **extra}))
+            with self.assertRaisesRegex(ValueError, message):
+                build.config(self.root)
+
+    def test_omitted_version_is_trimmed_from_the_package_only(self):
+        self.add_frozen_16()
+        self.cfg['omitVersions'] = ['1.6']
+        files, about = build.collect_files(self.root, self.cfg)
+        self.assertEqual([x.text for x in about.findall('supportedVersions/li')], ['1.7'])
+        self.assertIn(b'<!-- kept -->', files['About/About.xml'])
+        folders = files['LoadFolders.xml'].decode()
+        self.assertNotIn('v1.6', folders)
+        self.assertIn('<!-- 1.6 is frozen -->', folders)
+        self.assertIn('<v1.7>', folders)
+        self.assertFalse(any(name.startswith('1.6/') for name in files))
+        self.assertIn('<li>1.6</li>', (self.root / 'About/About.xml').read_text())
+        self.assertIn('<v1.6>', (self.root / 'LoadFolders.xml').read_text())
+
+    def test_omitted_version_cannot_ship_even_as_prebuilt(self):
+        sha = self.add_frozen_16()
+        self.cfg.update(omitVersions=['1.6'], prebuiltAssemblies={'1.6/Assemblies/Example.dll': sha})
+        self.cfg['include'].append('1.6')
+        with self.assertRaisesRegex(ValueError, 'omitted version 1.6'):
+            build.collect_files(self.root, self.cfg)
+
+    def test_omitted_version_cannot_ship_nested_content(self):
+        self.add_frozen_16()
+        content = self.root / '1.6/Defs/Plants.xml'
+        content.parent.mkdir()
+        content.write_text('<Defs/>')
+        self.cfg['omitVersions'] = ['1.6']
+        self.cfg['include'].append('1.6/Defs')
+        with self.assertRaisesRegex(ValueError, 'omitted version 1.6'):
+            build.collect_files(self.root, self.cfg)
+
+    def test_comment_does_not_count_as_an_omitted_version(self):
+        path = self.root / 'About/About.xml'
+        path.write_text(path.read_text().replace('<supportedVersions>',
+                                                 '<supportedVersions><!-- <li>1.6</li> -->'))
+        self.cfg['omitVersions'] = ['1.6']
+        with self.assertRaisesRegex(ValueError, 'does not list'):
+            build.collect_files(self.root, self.cfg)
+
+    def test_omission_preserves_commented_examples_and_surrounding_bytes(self):
+        self.add_frozen_16()
+        self.cfg['omitVersions'] = ['1.6']
+        about = (b'<ModMetaData><!-- <supportedVersions><li>1.6</li></supportedVersions> -->'
+                 b'<supportedVersions><!-- <li>1.6</li> -->\r\n<li>1.7</li></supportedVersions></ModMetaData>')
+        folders = b'<loadFolders><!-- <v1.6><li>1.6</li></v1.6> --><v1.7><li>1.7</li></v1.7></loadFolders>'
+        (self.root / 'About/About.xml').write_bytes(about.replace(b'\r\n', b'\r\n<li>1.6</li>'))
+        for mapping in (b'<v1.6 />', b'<v1.6><li/></v1.6 >', b'<v1.6><!-- </v1.6> --><li>1.6</li></v1.6>'):
+            with self.subTest(mapping=mapping):
+                (self.root / 'LoadFolders.xml').write_bytes(folders.replace(b'<v1.7>', mapping + b'<v1.7>'))
+                files, _ = build.collect_files(self.root, self.cfg)
+                self.assertEqual(files['About/About.xml'], about)
+                self.assertEqual(files['LoadFolders.xml'], folders)
+
+    def test_omitted_version_must_be_in_about(self):
+        self.cfg['omitVersions'] = ['1.5']
+        with self.assertRaisesRegex(ValueError, 'does not list'):
+            build.collect_files(self.root, self.cfg)
+
+    def test_new_about_version_still_fails_when_omitting(self):
+        self.add_frozen_16()
+        about = self.root / 'About/About.xml'
+        about.write_text(about.read_text().replace('<li>1.7</li>', '<li>1.7</li>\n    <li>1.8</li>'))
+        self.cfg['omitVersions'] = ['1.6']
+        with self.assertRaisesRegex(ValueError, 'Supported versions differ'):
+            build.collect_files(self.root, self.cfg)
+
 if __name__ == '__main__':
     unittest.main()
