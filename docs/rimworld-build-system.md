@@ -54,9 +54,17 @@ Development identity contains Los Angeles date, workflow run number, run attempt
 
 Stable/prerelease tags use `vYYYY.MM.DD[.N]`, with `-alpha.N`, `-beta.N`, or `-rc.N` for prereleases. Dates are validated. Blank manual versions use the current date in `America/Los_Angeles`, allocating the next unused stable suffix or beta number from existing tags. Explicit versions reject an existing tag; a tag-triggered run accepts its already-existing tag only at the packaged commit. Release publication is serialized within the repository. Concurrent pending release requests can be replaced by GitHub's concurrency scheduling; check the run rather than assuming every queued request publishes.
 
+### SemVer releases
+
+A consumer can set `"versionScheme": "semver"` in `rimworld-build.json`. The default is `"date"`, so existing consumers are unchanged. With SemVer:
+
+- Tags are `vMAJOR.MINOR.PATCH`, with `-alpha.N`, `-beta.N`, or `-rc.N` for prereleases. The channel rules are the same as for date versions.
+- There is no automatic allocation. A manual run needs an explicit `version`, and a tag push uses the tag.
+- Stable and prerelease packages fail unless `About.xml` `<modVersion>` equals the version without its `v`. A prerelease may instead carry only its core version, so `2.1.0` passes for `v2.1.0-beta.1`. Dev builds skip this check.
+
 Mod release version and supported RimWorld versions are separate. Normally distribute all supported game versions together and describe them in release notes and the Actions build summary. Do not put `1.6-1.7` in filenames or change package IDs/DLL names to match the slug.
 
-Existing semantic versions in `About.xml` and project files are preserved as internal mod/assembly versions. Calendar tags identify the distribution; they do not replace compiler/NuGet versions. The internal build summary includes `modVersion` separately. Existing historical releases/tags retain their original names.
+Existing semantic versions in `About.xml` and project files are preserved as internal mod/assembly versions. With the default date scheme, calendar tags identify the distribution and do not replace compiler/NuGet versions; SemVer consumers instead keep the tag and `modVersion` equal. The internal build summary includes `modVersion` separately. Existing historical releases/tags retain their original names.
 
 ## Triggers and release policy
 
@@ -150,6 +158,35 @@ python3 /path/to/shared/tools/ci/rimworld_build.py fingerprint --root /path/to/m
 ```
 
 Review the source and assembly changes together, and commit the refreshed manifest. Never use `fingerprint` simply to silence an unexplained failure. CI never refreshes it automatically.
+
+## Frozen game versions: prebuilt DLLs and omitted versions
+
+Two optional `rimworld-build.json` keys cover a game version that no longer gets development. Consumers that set neither are unchanged.
+
+### `prebuiltAssemblies`: ship a committed DLL without building it
+
+```json
+"assemblies": ["1.7/Assemblies/ExampleMod.dll"],
+"prebuiltAssemblies": {"1.6/Assemblies/ExampleMod.dll": "<sha256>"}
+```
+
+- `assemblies` lists the DLLs this build compiles. Compile mode still deletes them before the build commands run.
+- `prebuiltAssemblies` maps each DLL that is copied as committed to its lowercase SHA256. It is never deleted or rebuilt. It must be present, non-empty and match both the committed bytes in `HEAD` and its pin, or packaging fails.
+- A path cannot be in both lists. The prebuilt DLL's folder still has to be in `include`, and its game version stays in `supportedVersions`.
+- Build info records every packaged DLL's hash and lists the prebuilt ones; release notes name them as prebuilt and SHA256-pinned.
+- Update a pin only after validating the replacement DLL. Get the hash with `shasum -a 256 <path>`.
+
+### `omitVersions`: do not ship a version that About.xml lists
+
+```json
+"supportedVersions": ["1.7"],
+"omitVersions": ["1.6"]
+```
+
+- About.xml's versions minus `omitVersions` must equal `supportedVersions` in order. A version added to About.xml later still fails the build until the config names it.
+- The packaged `About/About.xml` drops the omitted `<li>` entries and the packaged `LoadFolders.xml` drops the omitted `<vX.Y>` blocks. Only live XML elements count. Comments and formatting outside the removed elements are preserved byte for byte. The repository files are not changed.
+- Packaging fails if any file under an omitted top-level version folder is included, even through a nested path or a pinned DLL. Other per-version About.xml blocks (`...ByVersion`) are left as they are; RimWorld ignores entries for other versions.
+- An omitted version that About.xml does not list exactly once, or one that is also in `supportedVersions`, fails the build.
 
 ## Local validation and maintenance
 

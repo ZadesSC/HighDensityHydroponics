@@ -12,13 +12,17 @@ import subprocess
 import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 import zipfile
 from zoneinfo import ZoneInfo
 
 CONFIG = '.github/rimworld-build.json'
 EXCLUDED = {'bin', 'obj', '__pycache__', '.git', 'Source', 'Souce', 'packages'}
 DATE_VERSION = r'v\d{4}\.\d{2}\.\d{2}(?:\.[1-9]\d*)?'
-RELEASE_VERSION = re.compile(DATE_VERSION + r'(?:-(alpha|beta|rc)\.[1-9]\d*)?')
+SEMVER_VERSION = r'v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)'
+PRERELEASE = r'(?:-(alpha|beta|rc)\.[1-9]\d*)?'
+RELEASE_VERSIONS = {'date': re.compile(DATE_VERSION + PRERELEASE, re.ASCII),
+                    'semver': re.compile(SEMVER_VERSION + PRERELEASE, re.ASCII)}
 
 
 def git(root, *args):
@@ -49,6 +53,25 @@ def config(root):
         raise ValueError('Invalid schema version or mod slug')
     if value['assemblyMode'] not in ('compile', 'committed'):
         raise ValueError('assemblyMode must be compile or committed')
+    if value.setdefault('versionScheme', 'date') not in RELEASE_VERSIONS:
+        raise ValueError('versionScheme must be date or semver')
+    prebuilt = value.setdefault('prebuiltAssemblies', {})
+    if not isinstance(prebuilt, dict) or not all(
+            isinstance(name, str) and isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha, re.ASCII)
+            for name, sha in prebuilt.items()):
+        raise ValueError('prebuiltAssemblies must map each DLL path to its lowercase SHA256')
+    if prebuilt:
+        pinned = [safe_path(root, name).resolve() for name in prebuilt]
+        for name in value.get('assemblies', []):
+            output = safe_path(root, name).resolve()
+            if output in pinned or (output.exists() and any(p.exists() and output.samefile(p) for p in pinned)):
+                raise ValueError('A DLL cannot be both built (assemblies) and prebuilt (prebuiltAssemblies)')
+    omitted = value.setdefault('omitVersions', [])
+    if not isinstance(omitted, list) or not all(isinstance(v, str) and re.fullmatch(r'\d+\.\d+', v, re.ASCII)
+                                                for v in omitted):
+        raise ValueError('omitVersions must list RimWorld versions such as "1.6"')
+    if len(set(omitted)) != len(omitted) or set(omitted) & set(value.get('supportedVersions', [])):
+        raise ValueError('omitVersions must be unique and must not overlap supportedVersions')
     return value
 
 
@@ -75,11 +98,14 @@ def check_fingerprint(root, cfg):
                          '.github/assembly-fingerprints.json; do not blindly accept new hashes.')
 
 
-def validate_version(version, channel):
-    match = RELEASE_VERSION.fullmatch(version)
+def validate_version(version, channel, scheme='date'):
+    match = RELEASE_VERSIONS[scheme].fullmatch(version)
     if not match:
+        if scheme == 'semver':
+            raise ValueError('Use vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-alpha.N/-beta.N/-rc.N')
         raise ValueError('Use vYYYY.MM.DD[.N] or vYYYY.MM.DD[.N]-alpha.N/-beta.N/-rc.N')
-    dt.datetime.strptime(version[1:11], '%Y.%m.%d')
+    if scheme == 'date':
+        dt.datetime.strptime(version[1:11], '%Y.%m.%d')
     if bool(match.group(1)) != (channel == 'prerelease'):
         raise ValueError('Version suffix does not match the selected release channel')
     return version
@@ -114,13 +140,15 @@ def select_version(root, cfg, channel, requested, env=None, now=None):
         requested = env['GITHUB_REF_NAME']
     requested = requested.strip()
     if requested:
-        version = validate_version(requested, channel)
+        version = validate_version(requested, channel, cfg.get('versionScheme', 'date'))
         if version in tags:
             if not is_tag:
                 raise ValueError(f'Tag already exists: {version}')
             if git(root, 'rev-parse', f'{version}^{{commit}}') != commit:
                 raise ValueError('Release tag does not match the packaged commit')
         return version
+    if cfg.get('versionScheme', 'date') == 'semver':
+        raise ValueError('SemVer releases need an explicit version, such as v1.2.3')
     prefix = now.strftime('v%Y.%m.%d')
     if channel == 'prerelease':
         number = 1
@@ -174,6 +202,82 @@ def prepare(root, cfg):
             subprocess.run(command, cwd=root, check=True, env=command_env)
 
 
+def packaged_assemblies(cfg):
+    return [*cfg['assemblies'], *cfg.get('prebuiltAssemblies', {})]
+
+
+def check_prebuilt(root, cfg, files):
+    """A prebuilt DLL ships as committed: it must be tracked by git and match its pinned SHA256."""
+    for name, expected in cfg.get('prebuiltAssemblies', {}).items():
+        committed = subprocess.run(['git', '-C', str(root), 'cat-file', 'blob', f'HEAD:{name}'],
+                                   capture_output=True)
+        if committed.returncode != 0:
+            raise ValueError(f'Prebuilt DLL is not committed to git: {name}')
+        if committed.stdout != files[name]:
+            raise ValueError(f'Prebuilt DLL differs from HEAD: {name}')
+        actual = hashlib.sha256(files[name]).hexdigest()
+        if actual != expected:
+            raise ValueError(f'Prebuilt DLL {name} has SHA256 {actual}, but the build config pins {expected}. '
+                             'Update the pin only after validating the new DLL.')
+
+
+def remove_version_elements(data, omitted, *, about):
+    """Use Expat's byte offsets to splice out real elements without reserializing the XML."""
+    parser = expat.ParserCreate(encoding='UTF-8')
+    stack = []
+    spans = []
+    counts = dict.fromkeys(omitted, 0)
+
+    def start(tag, attrs):
+        stack.append((tag, parser.CurrentByteIndex, []))
+
+    def characters(text):
+        stack[-1][2].append(text)
+
+    def end(tag):
+        _, begin, chunks = stack.pop()
+        if about:
+            if len(stack) != 2 or stack[-1][0] != 'supportedVersions' or tag != 'li':
+                return
+            version = ''.join(chunks).strip()
+        else:
+            if len(stack) != 1 or not tag.startswith('v'):
+                return
+            version = tag[1:]
+        if version not in counts:
+            return
+        counts[version] += 1
+        # For an empty element Expat already points past '/>', otherwise at '</'.
+        finish = parser.CurrentByteIndex
+        if data.startswith(b'</' + tag.encode(), finish):
+            finish = data.index(b'>', finish) + 1
+        spans.append((begin, finish))
+
+    parser.StartElementHandler = start
+    parser.CharacterDataHandler = characters
+    parser.EndElementHandler = end
+    parser.Parse(data, True)
+    if about:
+        for version, count in counts.items():
+            if count != 1:
+                raise ValueError(f'omitVersions names {version}, which About.xml does not list exactly once')
+    for begin, finish in reversed(spans):
+        data = data[:begin] + data[finish:]
+    return data
+
+
+def omit_versions(files, omitted):
+    if not omitted:
+        return
+    for name in files:
+        folder, sep, _ = name.partition('/')
+        if sep and folder in omitted:
+            raise ValueError(f'Cannot package files for omitted version {folder}: {name}')
+    files['About/About.xml'] = remove_version_elements(files['About/About.xml'], omitted, about=True)
+    if 'LoadFolders.xml' in files:
+        files['LoadFolders.xml'] = remove_version_elements(files['LoadFolders.xml'], omitted, about=False)
+
+
 def collect_files(root, cfg):
     paths = set()
     for name in cfg['include']:
@@ -192,13 +296,15 @@ def collect_files(root, cfg):
         if path.is_file():
             if path.suffix.lower() == '.xml':
                 ET.parse(path)
-            if path.suffix.lower() == '.dll' and relative not in cfg['assemblies']:
+            if path.suffix.lower() == '.dll' and relative not in packaged_assemblies(cfg):
                 raise ValueError(f'Unexpected dependency or unlisted DLL: {relative}')
             files[relative] = path.read_bytes()
-    required = ['About/About.xml', *cfg['assemblies']]
+    required = ['About/About.xml', *packaged_assemblies(cfg)]
     for name in required:
         if name not in files or not files[name]:
             raise ValueError(f'Missing or empty runtime file: {name}')
+    check_prebuilt(root, cfg, files)
+    omit_versions(files, cfg.get('omitVersions', []))
     about = ET.fromstring(files['About/About.xml'])
     supported = [x.text for x in about.findall('supportedVersions/li')]
     if supported != cfg['supportedVersions']:
@@ -218,13 +324,24 @@ def collect_files(root, cfg):
     return files, about
 
 
+def check_mod_version(about, version):
+    """SemVer releases must match About.xml; a prerelease may also carry only its core version."""
+    declared = (about.findtext('modVersion') or '').strip()
+    allowed = {version[1:], version[1:].split('-')[0]}
+    if declared not in allowed:
+        raise ValueError(f'About.xml modVersion {declared or "(missing)"} does not match release {version}')
+
+
 def package(root, cfg, version, channel, env=None):
     env = os.environ if env is None else env
+    scheme = cfg.get('versionScheme', 'date')
     if channel != 'dev':
-        validate_version(version, channel)
+        validate_version(version, channel, scheme)
     elif not re.fullmatch(r'dev\.\d{4}\.\d{2}\.\d{2}\.\d+\.\d+\.g[0-9a-f]{12}', version):
         raise ValueError('Invalid development build identity')
     files, about = collect_files(root, cfg)
+    if channel != 'dev' and scheme == 'semver':
+        check_mod_version(about, version)
     commit = git(root, 'rev-parse', 'HEAD')
     pr = {}
     event_file = env.get('GITHUB_EVENT_PATH')
@@ -233,11 +350,13 @@ def package(root, cfg, version, channel, env=None):
     info = {'schemaVersion': 1, 'mod': cfg['slug'], 'version': version,
             'channel': channel, 'commit': commit, 'ref': env.get('GITHUB_REF', git(root, 'branch', '--show-current')),
             'event': env.get('GITHUB_EVENT_NAME', 'local'), 'supportedVersions': cfg['supportedVersions'],
+            'omittedVersions': cfg.get('omitVersions', []),
             'modVersion': about.findtext('modVersion'), 'assemblyMode': cfg['assemblyMode'],
             'assemblyProvenance': ('Compiled from source in this run' if cfg['assemblyMode'] == 'compile'
                                    else 'Committed DLLs checked against source/assembly fingerprint baseline'),
             'dependencies': cfg.get('references', []) + cfg.get('dependencyNotes', []),
-            'assemblySha256': {name: hashlib.sha256(files[name]).hexdigest() for name in cfg['assemblies']},
+            'assemblySha256': {name: hashlib.sha256(files[name]).hexdigest() for name in packaged_assemblies(cfg)},
+            'prebuiltAssemblies': sorted(cfg.get('prebuiltAssemblies', {})),
             'toolingCommit': env.get('RIMWORLD_TOOLING_REF', 'local'),
             'prNumber': pr.get('number'), 'prHeadCommit': pr.get('head', {}).get('sha'),
             'runId': env.get('GITHUB_RUN_ID'), 'runAttempt': env.get('GITHUB_RUN_ATTEMPT')}
@@ -273,7 +392,9 @@ def package(root, cfg, version, channel, env=None):
     notes = [f'RimWorld: {", ".join(cfg["supportedVersions"])}.',
              f'Install: extract `{archive_path.name}` into your RimWorld Mods directory.',
              'Replace the existing mod folder before installing; keep only one copy enabled.',
-             f'Commit: `{commit}`. Assembly mode: `{cfg["assemblyMode"]}`.',
+             f'Commit: `{commit}`. Assembly mode: `{cfg["assemblyMode"]}`.'
+             + (' Prebuilt, SHA256-pinned: ' + ', '.join(f'`{name}`' for name in cfg['prebuiltAssemblies']) + '.'
+                if cfg.get('prebuiltAssemblies') else ''),
              'Required mods: ' + ', '.join(x.findtext('displayName') or x.findtext('packageId') or ''
                                            for x in about.findall('modDependencies/li')) + '.',
              'Download the named mod ZIP; GitHub source archives are not the installable package.']
